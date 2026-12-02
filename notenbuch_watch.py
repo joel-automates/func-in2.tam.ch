@@ -50,7 +50,7 @@ async (school) => {
 
 
 def env(name: str) -> str:
-    value = os.environ.get(name)
+    value = (os.environ.get(name) or "").strip()  # Zeilenumbrueche aus Secrets entfernen
     if not value:
         sys.exit(f"Umgebungsvariable {name} fehlt.")
     return value
@@ -172,13 +172,23 @@ def send_mail(subject: str, body: str) -> None:
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = env("SMTP_USER")
-    msg["To"] = os.environ.get("MAIL_TO", env("SMTP_USER"))
+    msg["To"] = (os.environ.get("MAIL_TO") or "").strip() or env("SMTP_USER")
     msg.set_content(body)
-    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-    port = int(os.environ.get("SMTP_PORT", "465"))
-    with smtplib.SMTP_SSL(host, port) as s:
-        s.login(env("SMTP_USER"), env("SMTP_PASSWORD"))
-        s.send_message(msg)
+    host = (os.environ.get("SMTP_HOST") or "smtp.gmail.com").strip()
+    user = env("SMTP_USER")
+    password = env("SMTP_PASSWORD").replace(" ", "")  # App-Passwort ohne Leerzeichen
+    print(f"SMTP: {host}:587 als {user[:3]}***@{user.split('@')[-1]} "
+          f"(Passwortlaenge {len(password)})")
+    try:
+        with smtplib.SMTP(host, 587, timeout=30) as s:
+            s.starttls()
+            s.login(user, password)
+            s.send_message(msg)
+    except (smtplib.SMTPAuthenticationError, smtplib.SMTPServerDisconnected) as e:
+        sys.exit(
+            f"Mail-Login abgelehnt ({e}).\n"
+            "Pruefe: SMTP_USER ist eine Gmail-Adresse, SMTP_PASSWORD ist ein "
+            "16-stelliges Google-App-Passwort (nicht dein normales Passwort).")
 
 
 def main() -> None:
