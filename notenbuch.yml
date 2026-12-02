@@ -1,0 +1,58 @@
+name: Notenbuch pruefen
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # alle 5 Minuten (GitHub startet oft etwas verspaetet)
+  workflow_dispatch:         # manuell starten zum Testen
+
+concurrency:
+  group: notenbuch
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Playwright-Browser aus Cache holen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-v1
+
+      - name: Abhaengigkeiten installieren
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      # Letzten bekannten Notenstand laden (liegt nur im Actions-Cache, nicht im Repo)
+      - name: Notenstand laden
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: grades-${{ github.run_id }}
+          restore-keys: grades-
+
+      - name: Notenbuch pruefen
+        env:
+          TAM_EMAIL: ${{ secrets.TAM_EMAIL }}
+          TAM_USERNAME: ${{ secrets.TAM_USERNAME }}
+          TAM_PASSWORD: ${{ secrets.TAM_PASSWORD }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python notenbuch_watch.py
+
+      - name: Notenstand speichern
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: grades-${{ github.run_id }}

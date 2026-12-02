@@ -1,0 +1,177 @@
+"""
+Notenbuch-Watcher fuer das Intranet Sek II (in2.tam.ch, BZU).
+
+Meldet sich mit deinem normalen Lernenden-Login an, liest alle Noten des
+aktuellen Semesters ueber die internen Notenbuch-Schnittstellen und schickt
+eine E-Mail, sobald eine Note neu dazugekommen ist oder sich geaendert hat.
+
+Konfiguration ueber Umgebungsvariablen (siehe README.md).
+"""
+
+import json
+import os
+import smtplib
+import sys
+from email.message import EmailMessage
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+SCHOOL = os.environ.get("TAM_SCHOOL", "bzu")
+LOGIN_URL = "https://in2.tam.ch/login"
+GRADEBOOK_URL = f"https://in2.tam.ch/intranet/{SCHOOL}/default/gradebook/index"
+STATE_FILE = Path(os.environ.get("STATE_FILE", "state/grades.json"))
+
+# Laeuft im Kontext von intranet.tam.ch (iframe), daher gehen die Session-Cookies mit.
+FETCH_ALL_GRADES_JS = """
+async (school) => {
+  const post = (url, data) => fetch(url, {
+    method: 'POST', credentials: 'include',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded',
+              'X-Requested-With': 'XMLHttpRequest'},
+    body: new URLSearchParams(data)
+  }).then(r => r.json());
+
+  const studentId = String(intranet.gradebook.list.studentId);
+  const periods = await fetch(`/${school}/gradebook/ajax-get-periods`,
+                              {credentials: 'include'}).then(r => r.json());
+  const period = periods.data.find(p => p.current) || periods.data[0];
+  const courses = await post(`/${school}/gradebook/ajax-get-courses-for-period`,
+                             {periodId: period.periodId, view: 'list'});
+  const result = {period: period.periodName || String(period.periodId), courses: []};
+  for (const c of courses.data) {
+    const g = await post(`/${school}/gradebook/ajax-list-get-grades`,
+                         {studentId, courseId: c.courseId, periodId: period.periodId});
+    result.courses.push({course: c.courseName, grades: (g.data || [])});
+  }
+  return result;
+}
+"""
+
+
+def env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        sys.exit(f"Umgebungsvariable {name} fehlt.")
+    return value
+
+
+def fetch_grades() -> dict:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        try:
+            # Schritt 1: E-Mail-Adresse auf in2.tam.ch
+            page.goto(LOGIN_URL, wait_until="networkidle")
+            page.locator("input").first.fill(env("TAM_EMAIL"))
+            page.get_by_role("button", name="Anmelden").click()
+
+            # Schritt 2: Benutzername + Passwort auf der Login-Seite
+            pw = page.locator("input[type=password]")
+            pw.wait_for(timeout=30_000)
+            user = page.locator(
+                "input[name=username], input[autocomplete=username], "
+                "input[type=text], input[type=email]"
+            ).first
+            user.fill(env("TAM_USERNAME"))
+            pw.fill(env("TAM_PASSWORD"))
+            pw.press("Enter")
+            page.wait_for_url("https://in2.tam.ch/**", timeout=30_000)
+            page.wait_for_load_state("networkidle")
+
+            # Schritt 3: Notenbuch oeffnen (laedt intranet.tam.ch im iframe)
+            page.goto(GRADEBOOK_URL, wait_until="networkidle")
+            frame = None
+            for _ in range(30):
+                frame = next((f for f in page.frames
+                              if "intranet.tam.ch" in f.url and "gradebook" in f.url), None)
+                if frame:
+                    break
+                page.wait_for_timeout(1000)
+            if not frame:
+                raise RuntimeError("Notenbuch-iframe nicht gefunden (Login fehlgeschlagen?)")
+            frame.wait_for_function(
+                "() => window.intranet && intranet.gradebook && intranet.gradebook.list "
+                "&& intranet.gradebook.list.studentId", timeout=30_000)
+            return frame.evaluate(FETCH_ALL_GRADES_JS, SCHOOL)
+        except Exception:
+            page.screenshot(path="debug_login.png", full_page=True)
+            raise
+        finally:
+            browser.close()
+
+
+def flatten(data: dict) -> dict:
+    """Macht aus der API-Antwort ein Dict {eindeutiger_schluessel: note}."""
+    out = {}
+    for c in data["courses"]:
+        for g in c["grades"]:
+            if g.get("title") == "Schnitt":
+                continue
+            key = f'{c["course"]}|{g.get("title")}|{g.get("date")}'
+            out[key] = {
+                "course": c["course"], "title": g.get("title"), "date": g.get("date"),
+                "value": g.get("value"), "weight": g.get("gradeWeight"),
+                "stroked": g.get("isGradeStroked") == "1",
+            }
+    return out
+
+
+def averages(data: dict) -> dict:
+    return {c["course"]: next((g["value"] for g in c["grades"]
+                               if g.get("title") == "Schnitt"), None)
+            for c in data["courses"]}
+
+
+def send_mail(subject: str, body: str) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = env("SMTP_USER")
+    msg["To"] = os.environ.get("MAIL_TO", env("SMTP_USER"))
+    msg.set_content(body)
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    port = int(os.environ.get("SMTP_PORT", "465"))
+    with smtplib.SMTP_SSL(host, port) as s:
+        s.login(env("SMTP_USER"), env("SMTP_PASSWORD"))
+        s.send_message(msg)
+
+
+def main() -> None:
+    data = fetch_grades()
+    current = flatten(data)
+    avgs = averages(data)
+
+    if not STATE_FILE.exists():
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(current, ensure_ascii=False, indent=1))
+        print(f"Erster Lauf: {len(current)} Noten als Ausgangsstand gespeichert.")
+        return
+
+    previous = json.loads(STATE_FILE.read_text())
+    changes = []
+    for key, g in current.items():
+        old = previous.get(key)
+        if old is None:
+            changes.append(("Neu", g))
+        elif old["value"] != g["value"] or old["stroked"] != g["stroked"]:
+            changes.append((f'Geaendert (vorher {old["value"]})', g))
+
+    if changes:
+        lines = []
+        for label, g in changes:
+            lines.append(
+                f'{label}: {g["course"]}\n'
+                f'  {g["title"]}: {g["value"]} (Gewichtung {g["weight"]}, {g["date"]})\n'
+                f'  Neuer Schnitt: {avgs.get(g["course"])}\n')
+        subject = ("Neue Note: " + changes[0][1]["course"]) if len(changes) == 1 \
+            else f"{len(changes)} neue/geaenderte Noten im Notenbuch"
+        send_mail(subject, "\n".join(lines) + f"\n{GRADEBOOK_URL}\n")
+        print(f"{len(changes)} Aenderung(en) gemeldet.")
+    else:
+        print("Keine neuen Noten.")
+
+    STATE_FILE.write_text(json.dumps(current, ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    main()

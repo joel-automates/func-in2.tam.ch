@@ -1,0 +1,4 @@
+state/
+debug_login.png
+.env
+__pycache__/
