@@ -77,6 +77,13 @@ def wait_for_login(page) -> None:
         if page.url.startswith("https://in2.tam.ch/") and "/login" not in page.url:
             page.wait_for_load_state("networkidle")
             return
+        # Shibboleth-Seite "Informationsfreigabe" (Accept/Reject): Freigabe an in2.tam.ch bestaetigen
+        try:
+            proceed = page.locator("[name=_eventId_proceed]:visible")
+            if proceed.count():
+                proceed.first.click()
+        except Exception:
+            pass  # Seite wechselt gerade
         page.wait_for_timeout(1000)
     host = page.url.split("?")[0]
     try:
