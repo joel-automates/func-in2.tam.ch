@@ -67,12 +67,12 @@ def fetch_grades() -> dict:
             page.get_by_role("button", name="Anmelden").click()
 
             # Schritt 2: Benutzername + Passwort auf der Login-Seite
-            pw = page.locator("input[type=password]")
+            # (Shibboleth-Login auf aai.tam.ch: Felder j_username / j_password)
+            pw = page.locator("input[name=j_password]")
             pw.wait_for(timeout=30_000)
-            user = page.locator(
-                "input[name=username], input[autocomplete=username], "
-                "input[type=text], input[type=email]"
-            ).first
+            user = page.locator("input[name=j_username]")
+            if user.count() == 0:
+                user = page.locator("input[type=text]:visible").first
             user.fill(env("TAM_USERNAME"))
             pw.fill(env("TAM_PASSWORD"))
             pw.press("Enter")
