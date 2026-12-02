@@ -56,6 +56,41 @@ def env(name: str) -> str:
     return value
 
 
+DIAG_JS = """
+() => ({
+  inputs: [...document.querySelectorAll('input')]
+    .filter(i => i.offsetParent !== null && i.type !== 'hidden')
+    .map(i => `${i.type}:${i.name || i.id}`),
+  buttons: [...document.querySelectorAll('button, input[type=submit]')]
+    .filter(b => b.offsetParent !== null)
+    .map(b => (b.innerText || b.value || '').trim()).filter(Boolean),
+  messages: [...document.querySelectorAll('.error, .k-error, .alert, [class*=error], [class*=message]')]
+    .filter(e => e.offsetParent !== null)
+    .map(e => e.innerText.trim()).filter(Boolean).slice(0, 5)
+})
+"""
+
+
+def wait_for_login(page) -> None:
+    """Wartet, bis der Login auf in2.tam.ch zurueckleitet. Sonst: Diagnose ins Log."""
+    for _ in range(45):
+        if page.url.startswith("https://in2.tam.ch/") and "/login" not in page.url:
+            page.wait_for_load_state("networkidle")
+            return
+        page.wait_for_timeout(1000)
+    host = page.url.split("?")[0]
+    try:
+        diag = page.evaluate(DIAG_JS)
+    except Exception as e:  # Seite mitten in einer Navigation
+        diag = {"fehler": str(e)}
+    raise RuntimeError(
+        f"Login nicht abgeschlossen. Haengt auf: {host}\n"
+        f"Sichtbare Felder: {diag.get('inputs')}\n"
+        f"Buttons: {diag.get('buttons')}\n"
+        f"Meldungen: {diag.get('messages')}"
+    )
+
+
 def fetch_grades() -> dict:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -70,14 +105,17 @@ def fetch_grades() -> dict:
             # (Shibboleth-Login auf aai.tam.ch: Felder j_username / j_password)
             pw = page.locator("input[name=j_password]")
             pw.wait_for(timeout=30_000)
-            user = page.locator("input[name=j_username]")
+            user = page.locator("input[name=j_username]:visible, input[name=loginuser]:visible")
             if user.count() == 0:
-                user = page.locator("input[type=text]:visible").first
-            user.fill(env("TAM_USERNAME"))
+                user = page.locator("input[type=text]:visible")
+            user.first.fill(env("TAM_USERNAME"))
             pw.fill(env("TAM_PASSWORD"))
-            pw.press("Enter")
-            page.wait_for_url("https://in2.tam.ch/**", timeout=30_000)
-            page.wait_for_load_state("networkidle")
+            submit = page.locator("button[type=submit]:visible, input[type=submit]:visible")
+            if submit.count():
+                submit.first.click()
+            else:
+                pw.press("Enter")
+            wait_for_login(page)
 
             # Schritt 3: Notenbuch oeffnen (laedt intranet.tam.ch im iframe)
             page.goto(GRADEBOOK_URL, wait_until="networkidle")
