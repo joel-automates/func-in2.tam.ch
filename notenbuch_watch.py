@@ -186,6 +186,13 @@ def main() -> None:
     current = flatten(data)
     avgs = averages(data)
 
+    if os.environ.get("TEST_MAIL", "").lower() == "true":
+        body = "Test-Mail vom Notenbuch-Watcher. Der Mailversand funktioniert.\n\n"
+        body += f"Semester {data['period']}, aktuelle Schnitte:\n"
+        body += "".join(f"  {c}: {a or '-'}\n" for c, a in avgs.items())
+        send_mail("Test: Notenbuch-Watcher", body)
+        print("Test-Mail gesendet.")
+
     if not STATE_FILE.exists():
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         STATE_FILE.write_text(json.dumps(current, ensure_ascii=False, indent=1))
